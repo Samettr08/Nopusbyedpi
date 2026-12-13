@@ -1,0 +1,7 @@
+/target/
+**/target/
+/assets/renders/
+**/*.pdb
+*.log
+.DS_Store
+Thumbs.db
