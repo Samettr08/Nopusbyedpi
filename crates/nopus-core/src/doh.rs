@@ -1,9 +1,15 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+#[cfg(feature = "native-tls")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::thread::{self, JoinHandle};
+#[cfg(feature = "native-tls")]
+use std::thread::JoinHandle;
+use std::thread;
 use std::time::{Duration, Instant};
+
+pub type DohTransportFn = Arc<dyn Fn(&str, &[u8]) -> Result<Vec<u8>, String> + Send + Sync>;
 
 #[derive(Clone)]
 struct CachedDns {
@@ -33,8 +39,7 @@ impl DohStats {
     }
 }
 
-/// Windows SChannel (native-tls) kullanan ortak ureq HTTP istemcisi.
-/// Önemli: ProxyEnable=1 aktifken döngüye girmemek için sistem proxy'sini kapalı tutar.
+#[cfg(feature = "native-tls")]
 pub fn build_http_agent(timeout_secs: u64) -> ureq::Agent {
     ureq::Agent::new_with_config(
         ureq::config::Config::builder()
@@ -50,7 +55,8 @@ pub fn build_http_agent(timeout_secs: u64) -> ureq::Agent {
     )
 }
 
-/// İsteğe bağlı yerel proxy üzerinden test yapmak için ureq istemcisi.
+#[cfg(feature = "native-tls")]
+#[allow(dead_code)]
 pub fn build_proxied_agent(timeout_secs: u64, proxy_addr: &str) -> Result<ureq::Agent, String> {
     let proxy = ureq::Proxy::new(&format!("http://{proxy_addr}"))
         .map_err(|e| format!("Proxy URI hatası: {e}"))?;
@@ -68,16 +74,15 @@ pub fn build_proxied_agent(timeout_secs: u64, proxy_addr: &str) -> Result<ureq::
     ))
 }
 
-/// Bilinen Türk Telekom / BTK engel sayfası IP'lerini ayıklar.
-fn is_poisoned_btk_ip(ip: Ipv4Addr) -> bool {
+pub fn is_poisoned_btk_ip(ip: Ipv4Addr) -> bool {
     ip == Ipv4Addr::new(195, 175, 254, 2)
 }
 
-fn is_poisoned_btk_ipv6(ip: Ipv6Addr) -> bool {
+pub fn is_poisoned_btk_ipv6(ip: Ipv6Addr) -> bool {
     ip == Ipv6Addr::new(0x2a01, 0x0358, 0x4014, 0x0a00, 0, 0, 0, 3)
 }
 
-/// RFC 8484 DNS-over-HTTPS (POST application/dns-message) ile ham DNS paketi çözer.
+#[cfg(feature = "native-tls")]
 pub fn resolve_doh_wire(
     agent: &ureq::Agent,
     endpoint: &str,
@@ -100,7 +105,7 @@ pub fn resolve_doh_wire(
     Ok(bytes)
 }
 
-/// DoH başarısız olursa hızlı alternatif DoH/UDP (77.88.8.8:1253) üzerinden ham DNS yanıtı alır.
+#[cfg(feature = "native-tls")]
 pub fn resolve_clean_wire_with_backup(
     agent: &ureq::Agent,
     endpoint: &str,
@@ -117,20 +122,26 @@ pub fn resolve_clean_wire_with_backup(
     if let Ok(bytes) = resolve_doh_wire(agent, backup, dns_query) {
         return Ok(bytes);
     }
-    // Son çare temiz alternatif port UDP (Yandex 77.88.8.8:1253)
+    query_udp_dns_wire("77.88.8.8:1253", dns_query, 1500)
+}
+
+pub fn query_udp_dns_wire(server: &str, dns_query: &[u8], timeout_ms: u64) -> Result<Vec<u8>, String> {
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(1500)));
-    sock.send_to(dns_query, "77.88.8.8:1253")
-        .map_err(|e| e.to_string())?;
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
+    sock.send_to(dns_query, server).map_err(|e| e.to_string())?;
     let mut buf = [0u8; 2048];
     let (n, _) = sock.recv_from(&mut buf).map_err(|e| e.to_string())?;
     if n < 12 {
         return Err("Geçersiz UDP DNS yanıtı".into());
     }
+    let (_, poisoned) = parse_wire_ips(&buf[..n]);
+    if poisoned {
+        return Err("Engelli DNS yanıtı filtrelendi".into());
+    }
     Ok(buf[..n].to_vec())
 }
 
-fn build_a_query_wire(host: &str) -> Option<Vec<u8>> {
+pub fn build_a_query_wire(host: &str) -> Option<Vec<u8>> {
     let mut query = Vec::with_capacity(64);
     query.extend_from_slice(&[
         0x13, 0x37, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -147,7 +158,7 @@ fn build_a_query_wire(host: &str) -> Option<Vec<u8>> {
     Some(query)
 }
 
-fn parse_wire_ips(bytes: &[u8]) -> (Vec<Ipv4Addr>, bool) {
+pub fn parse_wire_ips(bytes: &[u8]) -> (Vec<Ipv4Addr>, bool) {
     let mut ips = Vec::new();
     let mut poisoned = false;
     if bytes.len() < 12 {
@@ -224,7 +235,7 @@ fn parse_wire_ips(bytes: &[u8]) -> (Vec<Ipv4Addr>, bool) {
     (ips, poisoned)
 }
 
-fn extract_a_records(bytes: &[u8]) -> Vec<Ipv4Addr> {
+pub fn extract_a_records(bytes: &[u8]) -> Vec<Ipv4Addr> {
     let (ips, poisoned) = parse_wire_ips(bytes);
     if poisoned && ips.is_empty() {
         Vec::new()
@@ -248,20 +259,32 @@ fn query_udp_dns_a(server: &str, query: &[u8], timeout_ms: u64) -> Vec<Ipv4Addr>
     }
 }
 
-/// Önbellekli temiz paralel DNS çözücü (yarışan UDP + DoH + önbellek ön ısıtma).
 #[derive(Clone)]
 pub struct CleanDnsResolver {
     cache: Arc<Mutex<HashMap<String, CachedHostIps>>>,
-    agent: ureq::Agent,
+    wire_cache: Arc<Mutex<HashMap<Vec<u8>, CachedDns>>>,
+    doh_sender: Option<DohTransportFn>,
     doh_endpoint: String,
     udp_dns: String,
 }
 
 impl CleanDnsResolver {
+    #[cfg(feature = "native-tls")]
     pub fn new(doh_endpoint: String, udp_dns: String) -> Self {
+        let agent = build_http_agent(3);
+        let sender: DohTransportFn = Arc::new(move |ep, q| resolve_doh_wire(&agent, ep, q));
+        Self::with_transport(doh_endpoint, udp_dns, Some(sender))
+    }
+
+    pub fn with_transport(
+        doh_endpoint: String,
+        udp_dns: String,
+        doh_sender: Option<DohTransportFn>,
+    ) -> Self {
         Self {
             cache: Arc::new(Mutex::new(HashMap::new())),
-            agent: build_http_agent(3),
+            wire_cache: Arc::new(Mutex::new(HashMap::new())),
+            doh_sender,
             doh_endpoint,
             udp_dns,
         }
@@ -303,37 +326,32 @@ impl CleanDnsResolver {
 
         let (tx, rx) = mpsc::channel::<Vec<Ipv4Addr>>();
 
-        // Yarış 1: Tercih edilen temiz UDP DNS (ör. 77.88.8.8:1253)
         {
             let tx = tx.clone();
             let srv = self.udp_dns.clone();
             let q = query.clone();
             thread::spawn(move || {
-                let res = query_udp_dns_a(&srv, &q, 750);
-                let _ = tx.send(res);
+                let _ = tx.send(query_udp_dns_a(&srv, &q, 750));
             });
         }
 
-        // Yarış 2: Hızlı Google / Quad9 UDP DNS (BTK engel IP'leri filtrelenir)
         {
             let tx = tx.clone();
             let q = query.clone();
             let skip = self.udp_dns == "8.8.8.8:53";
             thread::spawn(move || {
                 let primary = if skip { "9.9.9.9:53" } else { "8.8.8.8:53" };
-                let res = query_udp_dns_a(primary, &q, 650);
-                let _ = tx.send(res);
+                let _ = tx.send(query_udp_dns_a(primary, &q, 650));
             });
         }
 
-        // Yarış 3: Şifreli DoH (dns.google / 1.1.1.1)
-        {
+        if let Some(ref sender) = self.doh_sender {
             let tx = tx.clone();
-            let agent = self.agent.clone();
+            let sender = Arc::clone(sender);
             let ep = self.doh_endpoint.clone();
             let q = query.clone();
             thread::spawn(move || {
-                let res = resolve_doh_wire(&agent, &ep, &q)
+                let res = sender(&ep, &q)
                     .map(|w| extract_a_records(&w))
                     .unwrap_or_default();
                 let _ = tx.send(res);
@@ -342,8 +360,9 @@ impl CleanDnsResolver {
         drop(tx);
 
         let mut ips = Vec::new();
-        let deadline = Instant::now() + Duration::from_millis(2400);
-        for _ in 0..3 {
+        let deadline = Instant::now() + Duration::from_millis(2200);
+        let expected = if self.doh_sender.is_some() { 3 } else { 2 };
+        for _ in 0..expected {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 break;
@@ -358,15 +377,16 @@ impl CleanDnsResolver {
             }
         }
 
-        // Yedek DoH (hepsi boş dönerse)
         if ips.is_empty() {
-            let backup = if self.doh_endpoint.contains("1.1.1.1") {
-                "https://dns.google/dns-query"
-            } else {
-                "https://1.1.1.1/dns-query"
-            };
-            if let Ok(wire) = resolve_doh_wire(&self.agent, backup, &query) {
-                ips = extract_a_records(&wire);
+            if let Some(ref sender) = self.doh_sender {
+                let backup = if self.doh_endpoint.contains("1.1.1.1") {
+                    "https://dns.google/dns-query"
+                } else {
+                    "https://1.1.1.1/dns-query"
+                };
+                if let Ok(wire) = sender(backup, &query) {
+                    ips = extract_a_records(&wire);
+                }
             }
         }
 
@@ -388,8 +408,99 @@ impl CleanDnsResolver {
 
         ips
     }
+
+    /// Ham DNS wire sorgusunu (ör. Android TUN port 53'ten gelen paket) temiz DNS ile çözer.
+    pub fn resolve_wire_packet(&self, query: &[u8]) -> Result<Vec<u8>, String> {
+        if query.len() < 12 {
+            return Err("Kısa DNS sorgusu".into());
+        }
+        let cache_key = query[2..].to_vec();
+        if let Ok(mut guard) = self.wire_cache.lock() {
+            if let Some(hit) = guard.get(&cache_key) {
+                if hit.expires_at > Instant::now() && hit.response.len() >= 2 {
+                    let mut resp = hit.response.clone();
+                    resp[0] = query[0];
+                    resp[1] = query[1];
+                    return Ok(resp);
+                }
+            }
+            if guard.len() > 512 {
+                let now = Instant::now();
+                guard.retain(|_, v| v.expires_at > now);
+            }
+        }
+
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        if let Some(ref sender) = self.doh_sender {
+            let tx = tx.clone();
+            let sender = Arc::clone(sender);
+            let ep = self.doh_endpoint.clone();
+            let q = query.to_vec();
+            thread::spawn(move || {
+                if let Ok(resp) = sender(&ep, &q) {
+                    let (_, poisoned) = parse_wire_ips(&resp);
+                    if !poisoned {
+                        let _ = tx.send(resp);
+                    }
+                }
+            });
+        }
+        {
+            let tx = tx.clone();
+            let srv = self.udp_dns.clone();
+            let q = query.to_vec();
+            thread::spawn(move || {
+                if let Ok(resp) = query_udp_dns_wire(&srv, &q, 900) {
+                    let _ = tx.send(resp);
+                }
+            });
+        }
+        {
+            let tx = tx.clone();
+            let q = query.to_vec();
+            thread::spawn(move || {
+                if let Ok(resp) = query_udp_dns_wire("8.8.8.8:53", &q, 800) {
+                    let _ = tx.send(resp);
+                }
+            });
+        }
+        drop(tx);
+
+        let deadline = Instant::now() + Duration::from_millis(2400);
+        let mut resolved = None;
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            if rem.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(rem) {
+                Ok(resp) if resp.len() >= 12 => {
+                    resolved = Some(resp);
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+
+        let Some(mut resp) = resolved else {
+            return Err("Temiz DNS yanıtı alınamadı".into());
+        };
+        resp[0] = query[0];
+        resp[1] = query[1];
+        if let Ok(mut guard) = self.wire_cache.lock() {
+            guard.insert(
+                cache_key,
+                CachedDns {
+                    response: resp.clone(),
+                    expires_at: Instant::now() + Duration::from_secs(120),
+                },
+            );
+        }
+        Ok(resp)
+    }
 }
 
+#[cfg(feature = "native-tls")]
 pub struct DohServer {
     running: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -397,6 +508,7 @@ pub struct DohServer {
     pub stats: Arc<DohStats>,
 }
 
+#[cfg(feature = "native-tls")]
 impl DohServer {
     pub fn start(listen_addr: String, endpoint: String) -> Result<Self, String> {
         let socket = UdpSocket::bind(&listen_addr)
@@ -508,6 +620,7 @@ impl DohServer {
     }
 }
 
+#[cfg(feature = "native-tls")]
 impl Drop for DohServer {
     fn drop(&mut self) {
         self.stop();

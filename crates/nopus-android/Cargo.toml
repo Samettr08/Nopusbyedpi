@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "nopus_android"
+version = "1.1.0"
+edition = "2021"
+
+[lib]
+name = "nopus_android"
+crate-type = ["cdylib"]
+
+[dependencies]
+nopus-core = { path = "../nopus-core" }
+jni = "0.21"
+libc = "0.2"
+smoltcp = { version = "0.12", default-features = false, features = [
+    "std",
+    "medium-ip",
+    "proto-ipv4",
+    "socket-tcp",
+] }

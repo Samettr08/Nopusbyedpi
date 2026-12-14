@@ -1432,12 +1432,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "nopus-core"
+version = "1.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "ureq",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "nopusbyedpi"
 version = "1.1.0"
 dependencies = [
  "cc",
  "image",
  "libloading 0.8.9",
+ "nopus-core",
  "raw-window-handle",
  "serde",
  "serde_json",

@@ -47,38 +47,37 @@ Nopusbyedpi/
 ├── assets/                   # Uygulama (.ico) ve sistem tepsisi (128x128 PNG / .ico) ikonları
 ├── vendor/windivert/         # WinDivert C SDK ve upstream lisans dosyası (LGPL-3.0 / GPL-2.0+)
 ├── tools/                    # Blender 3D marka betiği ve çok çözünürlüklü varlık paketleyici
-└── src/
-    ├── main.rs               # Tekil örnek (SingleInstance), WebView2 IPC ve --startup yaşam döngüsü
-    ├── controller.rs         # Çekirdek WinDivert <-> Sürücüsüz Proxy+DoH otomatik orkestrasyon
-    ├── proxy_engine.rs       # HTTP/CONNECT + SOCKS5h motoru, OneByte/TwoByte/OOB-SNI teknikleri
-    ├── doh.rs                # Yarışan UDP + RFC 8484 DoH çözücü, önbellek ve ön-ısıtma (prewarm)
-    ├── sys_net.rs            # WinINet, WinHTTP, Adapter DNS, ALL_PROXY ve Task Scheduler yönetimi
-    ├── windivert_engine.rs   # WinDivert çekirdek paket yakalama, sahte TTL ve sahte sağlama toplamı
-    ├── packet.rs             # TLS ClientHello SNI ayrıştırma, TLS record ve TCP/IP paket yardımcıları
-    ├── presets.rs            # Otomatik, GameMod ve GuardPass profilleri
-    ├── config.rs             # %LOCALAPPDATA%\Nopusbyedpi\config.json kalıcı yapılandırma
-    ├── tray.rs               # "sidebar" sistem tepsisi menüsü ve Windows 11 DWM köşe/çerçeve stili
-    └── ui.html               # Siyah-beyaz animasyonlu mini-telefon arayüzü
+├── crates/
+│   ├── nopus-core/           # Windows ve Android ortak DPI bölme, paket, preset ve DoH çekirdeği
+│   └── nopus-android/        # Android JNI + smoltcp TUN yönlendirici + protected socket (cdylib)
+├── android/                  # Kotlin VpnService + BootReceiver + siyah-beyaz WebView APK projesi
+└── src/                      # Windows masaüstü uygulaması (WinDivert + Proxy/SOCKS5h + WebView2)
 ```
 
 ---
 
 ### // BUILD FROM SOURCE
 
-**Gereksinimler:** Windows 10/11 (x64), [Rust (MSVC toolchain)](https://rustup.rs/) ve C/C++ Build Tools (`cl.exe`).
+**Windows Masaüstü (`nopusbyedpi.exe`):** Windows 10/11 (x64), [Rust (MSVC)](https://rustup.rs/) ve C/C++ Build Tools (`cl.exe`).
 
 ```powershell
-# Birim testlerini çalıştır
-cargo test
-
-# Canlı ISP doğrulama testleri (opsiyonel)
-cargo test -- --ignored
+# Tüm birim testleri (nopus-core + nopusbyedpi)
+cargo test --workspace
 
 # Harici VCRUNTIME bağımlılığı olmadan tek parça release derlemesi
 cargo build --release
 ```
 
-Derleme çıktısı `target\release\nopusbyedpi.exe` konumunda oluşturulur.
+**Android APK (`nopusbyedpi-v1.1.0.apk`):** JDK 17, Android SDK 35 + NDK, `cargo-ndk` ve `aarch64-linux-android` / `armv7-linux-androideabi`.
+
+```powershell
+Set-Location crates\nopus-android
+cargo ndk -t arm64-v8a -t armeabi-v7a -o ..\..\android\app\src\main\jniLibs build --release
+Set-Location ..\..\android
+.\gradlew.bat assembleRelease
+```
+
+Çıktılar: `target\release\nopusbyedpi.exe` (Windows) ve `android\app\build\outputs\apk\release\app-release.apk` (Android).
 
 ---
 

@@ -3,13 +3,12 @@
 mod branding;
 mod config;
 mod controller;
-mod doh;
-mod packet;
-mod presets;
 mod proxy_engine;
 mod sys_net;
 mod tray;
 mod windivert_engine;
+
+pub use nopus_core::{doh, packet, presets};
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
