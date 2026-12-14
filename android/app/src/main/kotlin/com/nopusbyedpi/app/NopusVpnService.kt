@@ -131,8 +131,6 @@ class NopusVpnService : VpnService() {
                 .addAddress("10.10.10.2", 32)
                 .addRoute("0.0.0.0", 0)
                 .addDnsServer("10.10.10.1")
-                .addAddress("fd00:10:10::2", 128)
-                .addRoute("::", 0)
 
             try {
                 builder.addDisallowedApplication(packageName)
@@ -203,6 +201,7 @@ class NopusVpnService : VpnService() {
                 requestMethod = "POST"
                 connectTimeout = 3000
                 readTimeout = 3000
+                useCaches = false
                 doOutput = true
                 setRequestProperty("Content-Type", "application/dns-message")
                 setRequestProperty("Accept", "application/dns-message")

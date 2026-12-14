@@ -38,14 +38,21 @@ fn get_cfg_lock() -> Arc<RwLock<DpiConfig>> {
 }
 
 pub fn protect_raw_fd(fd: RawFd) -> bool {
-    let guard = JNI_CTX.lock().unwrap();
-    let Some(ref ctx) = *guard else {
-        return true;
+    let (vm, service_ref) = {
+        let guard = JNI_CTX.lock().unwrap();
+        let Some(ref ctx) = *guard else {
+            return true;
+        };
+        let vm_ptr = ctx.jvm.get_java_vm_pointer();
+        let Ok(vm) = (unsafe { JavaVM::from_raw(vm_ptr) }) else {
+            return false;
+        };
+        (vm, ctx.service.clone())
     };
-    let Ok(mut env) = ctx.jvm.attach_current_thread() else {
+    let Ok(mut env) = vm.attach_current_thread() else {
         return false;
     };
-    match env.call_method(ctx.service.as_obj(), "protect", "(I)Z", &[JValue::Int(fd)]) {
+    match env.call_method(service_ref.as_obj(), "protect", "(I)Z", &[JValue::Int(fd)]) {
         Ok(val) => val.z().unwrap_or(false),
         Err(_) => {
             let _ = env.exception_clear();

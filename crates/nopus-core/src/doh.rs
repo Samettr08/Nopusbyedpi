@@ -411,8 +411,23 @@ impl CleanDnsResolver {
 
     /// Ham DNS wire sorgusunu (ör. Android TUN port 53'ten gelen paket) temiz DNS ile çözer.
     pub fn resolve_wire_packet(&self, query: &[u8]) -> Result<Vec<u8>, String> {
+        self.resolve_wire_packet_opts(query, false)
+    }
+
+    /// Yalnızca IPv4 VPN tünellerinde AAAA (IPv6) sorgularına anında boş NOERROR dönüp
+    /// IPv6 sızıntısını ve kara delik gecikmesini engeller.
+    pub fn resolve_wire_packet_ipv4_only(&self, query: &[u8]) -> Result<Vec<u8>, String> {
+        self.resolve_wire_packet_opts(query, true)
+    }
+
+    pub fn resolve_wire_packet_opts(&self, query: &[u8], empty_aaaa: bool) -> Result<Vec<u8>, String> {
         if query.len() < 12 {
             return Err("Kısa DNS sorgusu".into());
+        }
+        if empty_aaaa && extract_question_qtype(query) == Some(28) {
+            if let Some(empty) = build_empty_noerror_reply(query) {
+                return Ok(empty);
+            }
         }
         let cache_key = query[2..].to_vec();
         if let Ok(mut guard) = self.wire_cache.lock() {
@@ -432,18 +447,24 @@ impl CleanDnsResolver {
 
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         if let Some(ref sender) = self.doh_sender {
-            let tx = tx.clone();
-            let sender = Arc::clone(sender);
-            let ep = self.doh_endpoint.clone();
-            let q = query.to_vec();
-            thread::spawn(move || {
-                if let Ok(resp) = sender(&ep, &q) {
-                    let (_, poisoned) = parse_wire_ips(&resp);
-                    if !poisoned {
-                        let _ = tx.send(resp);
+            let mut endpoints = vec![
+                self.doh_endpoint.clone(),
+                "https://1.1.1.1/dns-query".to_string(),
+                "https://8.8.8.8/dns-query".to_string(),
+            ];
+            endpoints.dedup();
+            for ep in endpoints {
+                let tx = tx.clone();
+                let sender = Arc::clone(sender);
+                let q = query.to_vec();
+                thread::spawn(move || {
+                    if let Ok(resp) = sender(&ep, &q) {
+                        if is_usable_dns_wire(&resp) {
+                            let _ = tx.send(resp);
+                        }
                     }
-                }
-            });
+                });
+            }
         }
         {
             let tx = tx.clone();
@@ -451,7 +472,9 @@ impl CleanDnsResolver {
             let q = query.to_vec();
             thread::spawn(move || {
                 if let Ok(resp) = query_udp_dns_wire(&srv, &q, 900) {
-                    let _ = tx.send(resp);
+                    if is_usable_dns_wire(&resp) {
+                        let _ = tx.send(resp);
+                    }
                 }
             });
         }
@@ -460,20 +483,22 @@ impl CleanDnsResolver {
             let q = query.to_vec();
             thread::spawn(move || {
                 if let Ok(resp) = query_udp_dns_wire("8.8.8.8:53", &q, 800) {
-                    let _ = tx.send(resp);
+                    if is_usable_dns_wire(&resp) {
+                        let _ = tx.send(resp);
+                    }
                 }
             });
         }
         drop(tx);
 
-        let deadline = Instant::now() + Duration::from_millis(2400);
+        let deadline = Instant::now() + Duration::from_millis(2800);
         let mut resolved = None;
         while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
             if rem.is_zero() {
                 break;
             }
             match rx.recv_timeout(rem) {
-                Ok(resp) if resp.len() >= 12 => {
+                Ok(resp) if is_usable_dns_wire(&resp) => {
                     resolved = Some(resp);
                     break;
                 }
@@ -498,6 +523,76 @@ impl CleanDnsResolver {
         }
         Ok(resp)
     }
+}
+
+pub fn extract_question_qtype(query: &[u8]) -> Option<u16> {
+    if query.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([query[4], query[5]]);
+    if qdcount == 0 {
+        return None;
+    }
+    let mut pos = 12;
+    while pos < query.len() {
+        let len = query[pos] as usize;
+        pos += 1;
+        if len == 0 {
+            break;
+        }
+        if len & 0xC0 == 0xC0 {
+            pos += 1;
+            break;
+        }
+        pos = pos.checked_add(len)?;
+    }
+    if pos + 4 > query.len() {
+        return None;
+    }
+    Some(u16::from_be_bytes([query[pos], query[pos + 1]]))
+}
+
+pub fn build_empty_noerror_reply(query: &[u8]) -> Option<Vec<u8>> {
+    if query.len() < 12 {
+        return None;
+    }
+    let mut pos = 12;
+    while pos < query.len() {
+        let len = query[pos] as usize;
+        pos += 1;
+        if len == 0 {
+            break;
+        }
+        if len & 0xC0 == 0xC0 {
+            pos += 1;
+            break;
+        }
+        pos = pos.checked_add(len)?;
+    }
+    let q_end = pos + 4;
+    if q_end > query.len() {
+        return None;
+    }
+    let mut resp = Vec::with_capacity(q_end);
+    resp.extend_from_slice(&query[..q_end]);
+    let rd = query[2] & 0x01;
+    resp[2] = 0x80 | rd;
+    resp[3] = 0x80; // RA=1, RCODE=0 (NOERROR)
+    resp[4..6].copy_from_slice(&1u16.to_be_bytes());
+    resp[6..12].fill(0); // ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
+    Some(resp)
+}
+
+pub fn is_usable_dns_wire(resp: &[u8]) -> bool {
+    if resp.len() < 12 {
+        return false;
+    }
+    let rcode = resp[3] & 0x0F;
+    if rcode == 1 || rcode == 2 || rcode == 5 {
+        return false;
+    }
+    let (_, poisoned) = parse_wire_ips(resp);
+    !poisoned
 }
 
 #[cfg(feature = "native-tls")]
@@ -624,5 +719,29 @@ impl DohServer {
 impl Drop for DohServer {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_empty_noerror_for_aaaa_and_checks_usable_wire() {
+        let mut q = build_a_query_wire("google.com").unwrap();
+        let len = q.len();
+        q[len - 4] = 0x00;
+        q[len - 3] = 28; // QTYPE = AAAA
+        assert_eq!(extract_question_qtype(&q), Some(28));
+
+        let reply = build_empty_noerror_reply(&q).unwrap();
+        assert_eq!(reply[0..2], q[0..2]);
+        assert_eq!(reply[3] & 0x0F, 0);
+        assert_eq!(&reply[6..8], &[0, 0]);
+        assert!(is_usable_dns_wire(&reply));
+
+        let mut servfail = reply.clone();
+        servfail[3] = 0x82; // SERVFAIL
+        assert!(!is_usable_dns_wire(&servfail));
     }
 }

@@ -9,8 +9,8 @@ use std::time::{Duration, Instant as StdInstant};
 
 use nopus_core::doh::{is_poisoned_btk_ip, CleanDnsResolver};
 use nopus_core::packet::{
-    parse_ip_packet, recalc_checksums, tamper_http_host_case, IpVersion, PROTO_TCP, PROTO_UDP,
-    TCP_ACK, TCP_SYN,
+    parse_ip_packet, recalc_checksums, tamper_http_host_case, IpVersion, ParsedPacket, PROTO_TCP,
+    PROTO_UDP, TCP_ACK, TCP_RST, TCP_SYN,
 };
 use nopus_core::presets::DpiConfig;
 use nopus_core::tls_split::send_tls_with_dpi;
@@ -33,8 +33,10 @@ struct FlowKey {
 struct FlowEntry {
     handle: SocketHandle,
     up_tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    rx_pending: Option<Vec<u8>>,
     down_rx: mpsc::Receiver<Vec<u8>>,
     down_closed: Arc<AtomicBool>,
+    down_eof: bool,
     tx_tail: Vec<u8>,
     tx_tail_off: usize,
     handshake_sent: bool,
@@ -60,6 +62,24 @@ impl WakePipe {
     }
 }
 
+fn create_tun_interface(device: &mut VirtualTunDevice) -> Interface {
+    let mut iface_cfg = IfaceConfig::new(HardwareAddress::Ip);
+    iface_cfg.random_seed = 0x4E4F_5055_535F_3131;
+    let mut iface = Interface::new(iface_cfg, device, smol_now());
+    iface.set_any_ip(true);
+    iface.update_ip_addrs(|addrs| {
+        // smoltcp ağ geçidi 10.10.10.1/24 olmalı; telefon TUN istemcisi 10.10.10.2.
+        let _ = addrs.push(IpCidr::new(
+            IpAddress::Ipv4(Ipv4Address::new(10, 10, 10, 1)),
+            24,
+        ));
+    });
+    let _ = iface
+        .routes_mut()
+        .add_default_ipv4_route(Ipv4Address::new(10, 10, 10, 1));
+    iface
+}
+
 pub fn run_tun_loop(
     tun_fd: RawFd,
     pipe_rd: RawFd,
@@ -74,19 +94,7 @@ pub fn run_tun_loop(
     let wake = WakePipe { wr_fd: pipe_wr };
 
     let mut device = VirtualTunDevice::new(1500);
-    let mut iface_cfg = IfaceConfig::new(HardwareAddress::Ip);
-    iface_cfg.random_seed = 0x4E4F_5055_535F_3131;
-    let mut iface = Interface::new(iface_cfg, &mut device, smol_now());
-    iface.set_any_ip(true);
-    iface.update_ip_addrs(|addrs| {
-        let _ = addrs.push(IpCidr::new(
-            IpAddress::Ipv4(Ipv4Address::new(10, 10, 10, 2)),
-            32,
-        ));
-    });
-    let _ = iface
-        .routes_mut()
-        .add_default_ipv4_route(Ipv4Address::new(10, 10, 10, 1));
+    let mut iface = create_tun_interface(&mut device);
 
     let mut sockets = SocketSet::new(Vec::new());
     let mut flows: HashMap<FlowKey, FlowEntry> = HashMap::new();
@@ -237,7 +245,7 @@ fn handle_tun_rx_packet(
             let out = Arc::clone(outbound_pkts);
             let wk = wake.clone();
             thread::spawn(move || {
-                if let Ok(ans) = res.resolve_wire_packet(&q) {
+                if let Ok(ans) = res.resolve_wire_packet_ipv4_only(&q) {
                     let pkt = build_ipv4_udp_packet(dst_ip, 53, src_ip, key.src_port, &ans);
                     if let Ok(mut guard) = out.lock() {
                         guard.push_back(pkt);
@@ -319,10 +327,33 @@ fn handle_tun_rx_packet(
     }
 
     if parsed.l4_proto == PROTO_TCP {
+        if dst_ip == Ipv4Addr::new(10, 10, 10, 1) {
+            if (parsed.tcp_flags & TCP_SYN) != 0 && (parsed.tcp_flags & TCP_ACK) == 0 {
+                let rst = build_ipv4_tcp_rst_ack(raw, &parsed, src_ip, dst_ip);
+                if let Ok(mut guard) = outbound_pkts.lock() {
+                    guard.push_back(rst);
+                }
+                wake.wake();
+            }
+            return;
+        }
         if is_poisoned_btk_ip(dst_ip) {
             return;
         }
         let is_syn_only = (parsed.tcp_flags & TCP_SYN) != 0 && (parsed.tcp_flags & TCP_ACK) == 0;
+        if is_syn_only {
+            if let Some(existing) = flows.get(&key) {
+                let st = sockets.get::<tcp::Socket>(existing.handle).state();
+                if matches!(
+                    st,
+                    TcpState::Closed | TcpState::TimeWait | TcpState::Closing | TcpState::FinWait2
+                ) {
+                    if let Some(old) = flows.remove(&key) {
+                        sockets.remove(old.handle);
+                    }
+                }
+            }
+        }
         if is_syn_only && !flows.contains_key(&key) {
             let rx_buf = SocketBuffer::new(vec![0u8; 65536]);
             let tx_buf = SocketBuffer::new(vec![0u8; 65536]);
@@ -337,8 +368,8 @@ fn handle_tun_rx_packet(
             }
             let handle = sockets.add(tcp_sock);
 
-            let (up_tx, up_rx) = mpsc::sync_channel::<Vec<u8>>(16);
-            let (down_tx, down_rx) = mpsc::sync_channel::<Vec<u8>>(8);
+            let (up_tx, up_rx) = mpsc::sync_channel::<Vec<u8>>(64);
+            let (down_tx, down_rx) = mpsc::sync_channel::<Vec<u8>>(16);
             let down_closed = Arc::new(AtomicBool::new(false));
             spawn_upstream_tcp_worker(
                 key,
@@ -354,8 +385,10 @@ fn handle_tun_rx_packet(
                 FlowEntry {
                     handle,
                     up_tx: Some(up_tx),
+                    rx_pending: None,
                     down_rx,
                     down_closed,
+                    down_eof: false,
                     tx_tail: Vec::new(),
                     tx_tail_off: 0,
                     handshake_sent: false,
@@ -381,16 +414,36 @@ fn pump_tcp_flows(sockets: &mut SocketSet<'_>, flows: &mut HashMap<FlowKey, Flow
     for (key, flow) in flows.iter_mut() {
         let sock = sockets.get_mut::<tcp::Socket>(flow.handle);
 
-        while sock.can_recv() {
+        if let Some(pending) = flow.rx_pending.take() {
+            if let Some(ref tx) = flow.up_tx {
+                match tx.try_send(pending) {
+                    Ok(()) => flow.last_activity = StdInstant::now(),
+                    Err(mpsc::TrySendError::Full(p)) => flow.rx_pending = Some(p),
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        flow.up_tx.take();
+                        sock.abort();
+                    }
+                }
+            }
+        }
+
+        while flow.rx_pending.is_none() && sock.can_recv() {
             match sock.recv_slice(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     flow.last_activity = StdInstant::now();
                     flow.handshake_sent = true;
                     if let Some(ref tx) = flow.up_tx {
-                        if tx.send(buf[..n].to_vec()).is_err() {
-                            sock.abort();
-                            break;
+                        match tx.try_send(buf[..n].to_vec()) {
+                            Ok(()) => {}
+                            Err(mpsc::TrySendError::Full(p)) => {
+                                flow.rx_pending = Some(p);
+                                break;
+                            }
+                            Err(mpsc::TrySendError::Disconnected(_)) => {
+                                sock.abort();
+                                break;
+                            }
                         }
                     }
                 }
@@ -398,7 +451,7 @@ fn pump_tcp_flows(sockets: &mut SocketSet<'_>, flows: &mut HashMap<FlowKey, Flow
             }
         }
 
-        if flow.handshake_sent && !sock.may_recv() {
+        if flow.handshake_sent && flow.rx_pending.is_none() && !sock.may_recv() {
             flow.up_tx.take();
         }
 
@@ -440,20 +493,31 @@ fn pump_tcp_flows(sockets: &mut SocketSet<'_>, flows: &mut HashMap<FlowKey, Flow
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        if flow.down_closed.load(Ordering::Relaxed) {
-                            sock.close();
-                        }
+                        flow.down_eof = true;
                         break;
                     }
                 }
             }
         }
 
-        if flow.down_closed.load(Ordering::Relaxed)
+        if !flow.down_eof
+            && flow.down_closed.load(Ordering::Relaxed)
             && flow.tx_tail_off >= flow.tx_tail.len()
-            && flow.down_rx.try_recv().is_err()
             && sock.may_send()
         {
+            match flow.down_rx.try_recv() {
+                Ok(chunk) if !chunk.is_empty() => {
+                    flow.tx_tail = chunk;
+                    flow.tx_tail_off = 0;
+                }
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    flow.down_eof = true;
+                }
+            }
+        }
+        if flow.down_eof && flow.tx_tail_off >= flow.tx_tail.len() && sock.may_send() {
             sock.close();
         }
 
@@ -711,9 +775,47 @@ fn build_ipv4_udp_packet(
     pkt
 }
 
+fn build_ipv4_tcp_rst_ack(
+    orig: &[u8],
+    parsed: &ParsedPacket,
+    client_ip: Ipv4Addr,
+    srv_ip: Ipv4Addr,
+) -> Vec<u8> {
+    let ihl = parsed.ip_header_len;
+    let orig_seq = u32::from_be_bytes([orig[ihl + 4], orig[ihl + 5], orig[ihl + 6], orig[ihl + 7]]);
+    let ack_num = orig_seq.wrapping_add(1);
+    let mut pkt = vec![0u8; 40];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+    pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = PROTO_TCP;
+    pkt[12..16].copy_from_slice(&srv_ip.octets());
+    pkt[16..20].copy_from_slice(&client_ip.octets());
+
+    pkt[20..22].copy_from_slice(&parsed.dst_port.to_be_bytes());
+    pkt[22..24].copy_from_slice(&parsed.src_port.to_be_bytes());
+    pkt[24..28].copy_from_slice(&0u32.to_be_bytes());
+    pkt[28..32].copy_from_slice(&ack_num.to_be_bytes());
+    pkt[32] = 0x50;
+    pkt[33] = TCP_RST | TCP_ACK;
+    recalc_checksums(&mut pkt);
+    pkt
+}
+
 fn write_tun(tun_fd: RawFd, pkt: &[u8]) {
-    unsafe {
-        let _ = libc::write(tun_fd, pkt.as_ptr() as *const libc::c_void, pkt.len());
+    for _ in 0..4 {
+        let rc = unsafe { libc::write(tun_fd, pkt.as_ptr() as *const libc::c_void, pkt.len()) };
+        if rc >= 0 {
+            return;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EAGAIN) || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+        {
+            thread::yield_now();
+            continue;
+        }
+        return;
     }
 }
 
@@ -731,4 +833,52 @@ fn smol_now() -> SmolInstant {
     let mut guard = START.lock().unwrap();
     let t0 = *guard.get_or_insert_with(StdInstant::now);
     SmolInstant::from_millis(t0.elapsed().as_millis() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tun_gateway_accepts_any_ip_syn_and_emits_syn_ack() {
+        let mut device = VirtualTunDevice::new(1500);
+        let mut iface = create_tun_interface(&mut device);
+        let mut sockets = SocketSet::new(Vec::new());
+
+        let dst_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let mut sock = tcp::Socket::new(
+            SocketBuffer::new(vec![0u8; 4096]),
+            SocketBuffer::new(vec![0u8; 4096]),
+        );
+        sock.listen(IpListenEndpoint {
+            addr: Some(IpAddress::Ipv4(dst_ip)),
+            port: 443,
+        })
+        .unwrap();
+        let _handle = sockets.add(sock);
+
+        let mut syn = vec![0u8; 40];
+        syn[0] = 0x45;
+        syn[2..4].copy_from_slice(&40u16.to_be_bytes());
+        syn[8] = 64;
+        syn[9] = PROTO_TCP;
+        syn[12..16].copy_from_slice(&[10, 10, 10, 2]);
+        syn[16..20].copy_from_slice(&dst_ip.octets());
+        syn[20..22].copy_from_slice(&51234u16.to_be_bytes());
+        syn[22..24].copy_from_slice(&443u16.to_be_bytes());
+        syn[24..28].copy_from_slice(&1000u32.to_be_bytes());
+        syn[32] = 0x50;
+        syn[33] = TCP_SYN;
+        syn[34..36].copy_from_slice(&64240u16.to_be_bytes());
+        recalc_checksums(&mut syn);
+
+        device.rx_queue.push_back(syn);
+        iface.poll(smol_now(), &mut device, &mut sockets);
+        let tx = device
+            .tx_queue
+            .pop_front()
+            .expect("smoltcp must respond with SYN+ACK");
+        let parsed = parse_ip_packet(&tx).unwrap();
+        assert_eq!(parsed.tcp_flags & (TCP_SYN | TCP_ACK), TCP_SYN | TCP_ACK);
+    }
 }
